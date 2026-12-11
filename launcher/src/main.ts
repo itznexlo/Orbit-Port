@@ -2358,7 +2358,7 @@ function drawSettingsTabContent(): void {
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
               </div>
-              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).</p>
+              <p class="setting-desc">Applies AMD driver profile tweaks via <code>orbit nvprofile</code> (may ask for admin rights).</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
@@ -4401,7 +4401,7 @@ function wireEvents(): void {
  * space. Design size 1040x700 = 100 %. A fixed scale can be picked in Appearance.
  * ============================================================================ */
 
-const UI_SCALE_KEY = 'vodka.uiScale'
+const UI_SCALE_KEY = 'orbit.uiScale'
 const UI_SCALE_CHOICES: [string, string][] = [
   ['auto', 'Auto'],
   ['0.9', '90%'],
@@ -4810,8 +4810,8 @@ async function main(): Promise<void> {
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true
   try {
-    setupSeen = localStorage.getItem('vodka.setupSeen') === '1'
-    localStorage.setItem('vodka.setupSeen', '1')
+    setupSeen = localStorage.getItem('orbit.setupSeen') === '1'
+    localStorage.setItem('orbit.setupSeen', '1')
   } catch {
     // No storage: skip the first-run jump.
   }

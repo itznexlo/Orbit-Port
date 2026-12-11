@@ -2728,10 +2728,10 @@ dd {
 .update-banner-track.indeterminate .update-banner-fill {
   position: absolute;
   width: 35%;
-  animation: vodka-update-slide 1.2s ease-in-out infinite;
+  animation: orbit-update-slide 1.2s ease-in-out infinite;
 }
 
-@keyframes vodka-update-slide {
+@keyframes orbit-update-slide {
   0% { left: -35%; }
   100% { left: 100%; }
 }

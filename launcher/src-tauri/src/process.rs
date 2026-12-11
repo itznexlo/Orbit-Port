@@ -30,7 +30,7 @@ impl Kind {
         match self {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
-            Self::Profile => "NVIDIA Shader Profile",
+            Self::Profile => "AMD Shader Profile",
         }
     }
 }
@@ -118,26 +118,26 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     ));
 }
 
-/// Silently ensures the NVIDIA driver shader-heap profile is registered for
+/// Silently ensures the AMD driver shader-heap profile is registered for
 /// `orbit.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
-fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let is_nvidia = crate::hardware::detect()
+fn ensure_amd_profile(exe: &Path, root: &Path, output: &mut Output) {
+    let is_amd = crate::hardware::detect()
         .gpu
-        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
-    if !is_nvidia || !exe.is_file() {
+        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("amd") || gpu.to_ascii_lowercase().contains("radeon"));
+    if !is_amd || !exe.is_file() {
         return;
     }
     let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
         return;
     };
     if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
+        output.message("Applying AMD driver shader profile (UAC prompt)…");
+        output.note("AMD driver shader heap profile needs one-time administrator approval.");
         if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
+            output.note("AMD driver shader heap profile applied.");
         } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+            output.note("Skipped AMD driver shader heap profile (elevation canceled or failed); continuing launch.");
         }
     }
 }
@@ -724,7 +724,7 @@ impl Runner {
         match kind {
             Kind::Play => {
                 warn_foreign_shaders(config, root, output);
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
+                ensure_amd_profile(&config.paths.larp_exe, root, output);
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
@@ -742,7 +742,7 @@ impl Runner {
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
         {
-            output.message("Applying NVIDIA shader profile (UAC prompt)…");
+            output.message("Applying AMD shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
@@ -787,7 +787,7 @@ impl Runner {
                 }
             }
         } else if output.status.kind == Kind::Profile {
-            output.message("Applying NVIDIA shader profile");
+            output.message("Applying AMD shader profile");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
@@ -967,7 +967,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
+            "GPU Driver Reset / Device Removed (0x887A0005): On AMD, run Apply AMD Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
         0xC000_0409 => {
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set orbit.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -989,7 +989,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RX 6000-series / RTX 20-series or newer).".into()
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }

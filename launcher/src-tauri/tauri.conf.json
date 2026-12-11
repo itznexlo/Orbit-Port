@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "VODKA",
+      "title": "Orbit",
       "decorations": false,
       "width": 1040,
       "height": 700,
@@ -32,9 +32,6 @@
     "windows": {
       "nsis": {}
     },
-    "externalBin": [
-      "vodka.exe"
-    ],
     "resources": {
       "../resources/**/*": "resources/"
     }

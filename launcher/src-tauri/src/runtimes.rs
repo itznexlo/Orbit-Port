@@ -42,6 +42,15 @@ enum Source {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Vendor {
+    Core,       // Required for all (Agility SDK, SDL)
+    Amd,        // AMD FidelityFX (FSR, AFMF, RSR, Anti-Lag+)
+    Intel,      // Intel XeSS
+    Nvidia,     // NVIDIA DLSS, Streamline, MFG Unlocker
+}
+
 struct Package {
     id: &'static str,
     title: &'static str,
@@ -49,13 +58,14 @@ struct Package {
     folder: &'static str,
     source: Source,
     members: &'static [Member],
+    vendor: Vendor,
 }
 
 const PACKAGES: &[Package] = &[
     Package {
         id: "agility",
         title: "Direct3D 12 Agility SDK 1.620.2",
-        detail: "Microsoft’s Direct3D 12 runtime.",
+        detail: "Microsoft’s Direct3D 12 runtime (required for D3D12Core.dll).",
         folder: "D3D12",
         source: Source::Archive {
             url: "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg",
@@ -73,6 +83,7 @@ const PACKAGES: &[Package] = &[
                 "c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af",
             ),
         ],
+        vendor: Vendor::Core,
     },
     Package {
         id: "sdl",
@@ -95,11 +106,12 @@ const PACKAGES: &[Package] = &[
                 "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
             ),
         ],
+        vendor: Vendor::Core,
     },
     Package {
         id: "dlss",
-        title: "NVIDIA DLSS 310.9.16",
-        detail: "DLSS upscaling for GeForce RTX.",
+        title: "NVIDIA DLSS 310.9.16 (Optional - NVIDIA only)",
+        detail: "DLSS upscaling for GeForce RTX. Only install if you have an NVIDIA GPU and want DLSS.",
         folder: "dlss",
         source: Source::Files {
             base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
@@ -109,10 +121,11 @@ const PACKAGES: &[Package] = &[
             "",
             "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
         )],
+        vendor: Vendor::Nvidia,
     },
     Package {
         id: "dlss-rr",
-        title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
+        title: "NVIDIA DLSS Ray Reconstruction 310.9.16 (Optional - NVIDIA only)",
         detail: "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
         folder: "dlss",
         source: Source::Files {
@@ -123,11 +136,12 @@ const PACKAGES: &[Package] = &[
             "",
             "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
         )],
+        vendor: Vendor::Nvidia,
     },
     Package {
         id: "dlss-int8",
-        title: "DLSS INT8 Accelerator 0.4.3-bugfix2",
-        detail: "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
+        title: "DLSS INT8 Accelerator 0.4.3-bugfix2 (Optional - NVIDIA only)",
+        detail: "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30.",
         folder: "dlss-int8",
         source: Source::Archive {
             url: "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
@@ -181,11 +195,12 @@ const PACKAGES: &[Package] = &[
                 "4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9",
             ),
         ],
+        vendor: Vendor::Nvidia,
     },
     Package {
         id: "fsr",
-        title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
+        title: "AMD FidelityFX 2.4.0 (FSR 3.1 + Frame Generation)",
+        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU. PRIMARY for AMD/RDNA.",
         folder: "fsr",
         source: Source::Files {
             base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
@@ -207,11 +222,12 @@ const PACKAGES: &[Package] = &[
                 "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
             ),
         ],
+        vendor: Vendor::Amd,
     },
     Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
-        detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA/AMD, 2×–4× on Intel Arc).",
+        detail: "XeSS Super Resolution and Frame Generation + XeLL (works on AMD/NVIDIA/Intel).",
         folder: "xess",
         source: Source::Archive {
             url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
@@ -239,11 +255,12 @@ const PACKAGES: &[Package] = &[
                 "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df",
             ),
         ],
+        vendor: Vendor::Intel,
     },
     Package {
         id: "streamline",
-        title: "NVIDIA Streamline 2.14.16",
-        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
+        title: "NVIDIA Streamline 2.14.16 (Optional - NVIDIA only)",
+        detail: "Native DLSS frame generation and Reflex. Only for NVIDIA RTX 40/50 series.",
         folder: "streamline",
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
@@ -282,11 +299,12 @@ const PACKAGES: &[Package] = &[
                 "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
             ),
         ],
+        vendor: Vendor::Nvidia,
     },
     Package {
         id: "mfg",
-        title: "Universal MFG-Unlocker 1.7.3",
-        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).",
+        title: "Universal MFG-Unlocker 1.7.3 (Optional - NVIDIA only)",
+        detail: "Unlocks Streamline DLSS Frame Generation on GeForce RTX 20/30/40. Only for NVIDIA.",
         folder: "mfg",
         source: Source::Archive {
             url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
@@ -297,6 +315,7 @@ const PACKAGES: &[Package] = &[
             "MFGUnlocker.dll",
             "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
         )],
+        vendor: Vendor::Nvidia,
     },
 ];
 
@@ -316,6 +335,7 @@ pub struct Status {
     status: State,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
+    vendor: Vendor,
 }
 
 #[derive(Clone, Serialize)]
@@ -389,6 +409,7 @@ fn status(root: &Path, package: &Package) -> Status {
         status,
         missing,
         mismatched,
+        vendor: package.vendor,
     }
 }
 
@@ -407,6 +428,7 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     status: State::Missing,
                     missing: package.members.iter().map(|file| file.name).collect(),
                     mismatched: Vec::new(),
+                    vendor: package.vendor,
                 }
             }
         })
@@ -565,7 +587,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent("LARP Launcher/0.1")
+        .user_agent("Orbit Launcher/1.0")
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;
@@ -575,8 +597,13 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         }
         return Ok(());
     }
+    // Default: Install only Core + AMD packages (skip NVIDIA/Intel unless explicitly requested)
     let mut errors = Vec::new();
     for package in PACKAGES {
+        // Skip NVIDIA packages by default (user must explicitly request them)
+        if matches!(package.vendor, Vendor::Nvidia) {
+            continue;
+        }
         let current = status(root, package);
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)

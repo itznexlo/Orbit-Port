@@ -186,8 +186,6 @@ impl Config {
                 [
                     dir.join("orbit.exe"),
                     dir.join("bin").join("orbit.exe"),
-                    dir.join("larp.exe"),
-                    dir.join("bin").join("larp.exe"),
                 ]
             })
             .find(|file| file.is_file())
