@@ -378,19 +378,58 @@ fn check_gpu(facts: &Facts) -> Check {
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         0x1002 => {
-            // AMD GPU - check for RDNA 2+ (FSR 3/4 support)
-            let is_rdna2_plus = facts.gpu.to_lowercase().contains("rdna 3") ||
-                                facts.gpu.to_lowercase().contains("rdna 4") ||
-                                facts.gpu.to_lowercase().contains("rx 6") ||
-                                facts.gpu.to_lowercase().contains("rx 7") ||
-                                facts.gpu.to_lowercase().contains("rx 9") ||
-                                facts.gpu.to_lowercase().contains("7000") ||
-                                facts.gpu.to_lowercase().contains("9000");
-            if is_rdna2_plus {
-                Check::new("gpu", title, Status::Ok, format!("{vram} — FSR 3/4 Frame Generation supported on RDNA 3/4."))
+            // AMD GPU - detect RDNA generation for detailed capability reporting
+            let gpu_lower = facts.gpu.to_lowercase();
+            let (rdna_gen, rdna_name, fsr_support, fg_support) = if gpu_lower.contains("rx 9")
+                || gpu_lower.contains("radeon rx 9")
+                || gpu_lower.contains("gfx12")
+                || gpu_lower.contains("9070")
+                || gpu_lower.contains("9060")
+                || gpu_lower.contains("9050") {
+                (4, "RDNA 4 / GFX12", "FSR 4", "Frame Generation (AFMF 2+)")
+            } else if gpu_lower.contains("rx 7")
+                || gpu_lower.contains("radeon rx 7")
+                || gpu_lower.contains("gfx11")
+                || gpu_lower.contains("7900")
+                || gpu_lower.contains("7800")
+                || gpu_lower.contains("7700")
+                || gpu_lower.contains("7600") {
+                (3, "RDNA 3 / GFX11", "FSR 3", "Frame Generation (AFMF 2)")
+            } else if gpu_lower.contains("rx 6")
+                || gpu_lower.contains("radeon rx 6")
+                || gpu_lower.contains("gfx10.3")
+                || gpu_lower.contains("6900")
+                || gpu_lower.contains("6800")
+                || gpu_lower.contains("6700")
+                || gpu_lower.contains("6600")
+                || gpu_lower.contains("6500")
+                || gpu_lower.contains("6400") {
+                (2, "RDNA 2 / GFX10.3", "FSR 2/3", "No Frame Generation")
+            } else if gpu_lower.contains("rx 5")
+                || gpu_lower.contains("radeon rx 5")
+                || gpu_lower.contains("gfx10")
+                || gpu_lower.contains("5700")
+                || gpu_lower.contains("5600")
+                || gpu_lower.contains("5500") {
+                (1, "RDNA 1 / GFX10", "FSR 1/2", "No Frame Generation")
             } else {
-                Check::new("gpu", title, Status::Warn, format!("{vram} — FSR Frame Generation requires RDNA 2+ (RX 6000 series or newer)."))
-            }
+                (0, "Pre-RDNA", "FSR 1", "No Frame Generation")
+            };
+
+            let detail = if rdna_gen >= 2 {
+                format!("{vram} — {}: {} upscaling, {} supported.", rdna_name, fsr_support, fg_support)
+            } else if rdna_gen == 1 {
+                format!("{vram} — {}: {} upscaling only.", rdna_name, fsr_support)
+            } else {
+                format!("{vram} — Legacy AMD GPU: {} upscaling only. RDNA 2+ recommended for best experience.", fsr_support)
+            };
+
+            let status = if rdna_gen >= 4 { Status::Ok }
+            else if rdna_gen >= 2 { Status::Ok }
+            else if rdna_gen == 1 { Status::Warn }
+            else { Status::Warn };
+
+            Check::new("gpu", title, status, detail)
         }
         0x8086 => Check::new("gpu", title, Status::Ok, format!("{vram} — XeSS upscaling and Frame Generation supported.")),
         _ => Check::new("gpu", title, Status::Info, vram),
@@ -419,16 +458,44 @@ fn check_driver(facts: &Facts) -> Option<Check> {
             let (year, month, build) = facts.amd_driver?;
             let title = "AMD driver";
             let detail = format!("Version {year}.{month:02}.{build}.");
-            Some(if (year, month, build) >= MIN_AMD_DRIVER {
-                Check::new("driver", title, Status::Ok, detail)
+
+            // Detect RDNA generation for driver requirement messaging
+            let gpu_lower = facts.gpu.to_lowercase();
+            let is_rdna4 = gpu_lower.contains("rx 9")
+                || gpu_lower.contains("radeon rx 9")
+                || gpu_lower.contains("gfx12")
+                || gpu_lower.contains("9070")
+                || gpu_lower.contains("9060")
+                || gpu_lower.contains("9050");
+            let is_rdna3 = gpu_lower.contains("rx 7")
+                || gpu_lower.contains("radeon rx 7")
+                || gpu_lower.contains("gfx11")
+                || gpu_lower.contains("7900")
+                || gpu_lower.contains("7800")
+                || gpu_lower.contains("7700")
+                || gpu_lower.contains("7600");
+
+            let driver_sufficient = (year, month, build) >= MIN_AMD_DRIVER;
+
+            Some(if driver_sufficient {
+                let msg = if is_rdna4 {
+                    format!("{detail} RDNA 4 / RX 9070 series detected — driver supports FSR 4, Frame Generation (AFMF 2+), Mesh Shaders, Sampler Feedback, Work Graphs.")
+                } else if is_rdna3 {
+                    format!("{detail} RDNA 3 detected — driver supports FSR 3, Frame Generation (AFMF 2).")
+                } else {
+                    detail
+                };
+                Check::new("driver", title, Status::Ok, msg)
             } else {
-                Check::new(
-                    "driver",
-                    title,
-                    Status::Warn,
-                    format!("{detail} Older than {}.{:02}.{}: update for FSR 4 / Frame Generation support and stability.", MIN_AMD_DRIVER.0, MIN_AMD_DRIVER.1, MIN_AMD_DRIVER.2),
-                )
-                .fix("Get the latest driver", false, false)
+                let msg = if is_rdna4 {
+                    format!("{detail} CRITICAL: RDNA 4 / RX 9070 series requires Adrenalin 24.12.1+ for FSR 4, Frame Generation, Mesh Shaders, Sampler Feedback, Work Graphs, and stability. Current driver is too old.")
+                } else if is_rdna3 {
+                    format!("{detail} RDNA 3 detected: update to 24.12.1+ for FSR 3 Frame Generation and stability.")
+                } else {
+                    format!("{detail} Older than {}.{:02}.{}: update for FSR support and stability.", MIN_AMD_DRIVER.0, MIN_AMD_DRIVER.1, MIN_AMD_DRIVER.2)
+                };
+                Check::new("driver", title, Status::Warn, msg)
+                    .fix("Get the latest driver", false, false)
             })
         }
         _ => None,
@@ -496,20 +563,66 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     let title = "Hardware-accelerated GPU scheduling";
     let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
     let is_amd = facts.vendor == 0x1002;
+
+    // Detect RDNA 4 for specific messaging
+    let gpu_lower = facts.gpu.to_lowercase();
+    let is_rdna4 = gpu_lower.contains("rx 9")
+        || gpu_lower.contains("radeon rx 9")
+        || gpu_lower.contains("gfx12")
+        || gpu_lower.contains("9070")
+        || gpu_lower.contains("9060")
+        || gpu_lower.contains("9050");
+
     Some(match mode {
         Some(2) => Check::new(
             "hags",
             title,
             Status::Ok,
-            if is_amd { "On (beneficial for AMD Frame Generation / FSR)." } else { "On (needed for DLSS Frame Generation)." }
+            if is_amd {
+                if is_rdna4 { "On (required for RDNA 4 / RX 9070 Frame Generation, FSR 4, and SAM)." }
+                else { "On (beneficial for AMD Frame Generation / FSR)." }
+            } else { "On (needed for DLSS Frame Generation)." }
         ),
         _ => Check::new(
             "hags",
             title,
             Status::Warn,
-            if is_amd { "Off: AMD Frame Generation / FSR performance may suffer without it." } else { "Off: DLSS Frame Generation cannot run without it." }
+            if is_amd {
+                if is_rdna4 { "Off: RDNA 4 / RX 9070 Frame Generation, FSR 4, and Smart Access Memory require HAGS." }
+                else { "Off: AMD Frame Generation / FSR performance may suffer without it." }
+            } else { "Off: DLSS Frame Generation cannot run without it." }
         ).fix("Turn on", true, true),
     })
+}
+
+/// Check if Hardware-accelerated GPU scheduling (HAGS) is enabled
+/// Returns true if HAGS is on (mode 2), false otherwise
+pub fn check_hags_status() -> bool {
+    const GRAPHICS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
+    fn dword(data: &str) -> Option<u32> {
+        u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
+    }
+    fn reg_value(key: &str, name: &str) -> Option<String> {
+        let text = run("reg.exe", &["query", key, "/v", name])?;
+        parse_reg_value(&text, name)
+    }
+    fn run(program: &str, args: &[&str]) -> Option<String> {
+        let out = command(program).args(args).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    fn parse_reg_value(text: &str, name: &str) -> Option<String> {
+        text.lines().find_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix(name)?;
+            let rest = rest.trim_start();
+            let (_kind, data) = rest.split_once(char::is_whitespace)?;
+            Some(data.trim().to_owned())
+        })
+    }
+
+    reg_value(GRAPHICS_KEY, "HwSchMode")
+        .and_then(|d| dword(&d))
+        .is_some_and(|mode| mode == 2)
 }
 
 /// Files of the game dump whose absence the title asserts on.

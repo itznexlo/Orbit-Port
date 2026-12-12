@@ -238,6 +238,7 @@ struct FeatureLevels {
 
 /// Feature query 0, what an RDNA 2 GPU reports. The console's layout has
 /// one field more than PC's (index 11).
+/// Updated for RDNA 4 / GFX12 capabilities: mesh shaders, sampler feedback, work graphs
 const OPTIONS: [u32; 16] = [
     1,  // double-precision shader operations
     1,  // output-merger logic operations
@@ -257,6 +258,27 @@ const OPTIONS: [u32; 16] = [
     2,  // resource heap tier
 ];
 
+/// Additional D3D12 options for RDNA 4 / GFX12 features (OPTIONS7+)
+/// These represent mesh shaders, sampler feedback, work graphs, etc.
+const OPTIONS7: [u32; 8] = [
+    1,  // MeshShaderTier (1 = supported on RDNA 3+)
+    1,  // SamplerFeedbackTier (1 = supported on RDNA 3+)
+    0,  // reserved
+    0,  // reserved
+    0,  // reserved
+    0,  // reserved
+    0,  // reserved
+    0,  // reserved
+];
+
+/// Work graphs support (OPTIONS18)
+const OPTIONS18: [u32; 4] = [
+    1,  // WorkGraphsTier (1 = supported on RDNA 4)
+    0,  // reserved
+    0,  // reserved
+    0,  // reserved
+];
+
 extern "system" fn check_feature_support(
     _: This,
     feature: u32,
@@ -268,12 +290,19 @@ extern "system" fn check_feature_support(
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    // D3D12_OPTIONS7 (7) - mesh shaders, sampler feedback
+    const OPTIONS7_QUERY: u32 = 7;
+    // D3D12_OPTIONS18 (18) - work graphs
+    const OPTIONS18_QUERY: u32 = 18;
+
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
+        OPTIONS7_QUERY => size_of_val(&OPTIONS7),
+        OPTIONS18_QUERY => size_of_val(&OPTIONS18),
         _ => {
             tracing::warn!(feature, size, "device: a feature query not implemented; refused");
             return E_NOTIMPL;
@@ -313,6 +342,16 @@ extern "system" fn check_feature_support(
             // Format, sample count, flags in; one quality level out for the
             // counts the hardware has.
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
+            S_OK
+        }
+        OPTIONS7_QUERY => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 8]>().write_unaligned(OPTIONS7) };
+            S_OK
+        }
+        OPTIONS18_QUERY => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 4]>().write_unaligned(OPTIONS18) };
             S_OK
         }
         _ => feature_levels(data),

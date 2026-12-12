@@ -583,7 +583,9 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
 }
 
 export function isBinarySwitchDef(def: Definition): boolean {
-  return def.choices.length === 2 && def.choices[0] === 'off' && def.choices[1] === 'on'
+  const choices = def.choices ?? def.options
+  if (!choices || choices.length !== 2) return false
+  return choices[0].value === 'off' && choices[1].value === 'on'
 }
 
 export function advancedGroup({ key }: Definition): string {
@@ -651,4 +653,5 @@ export const icons = {
   winMax: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>`,
   winRestore: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.2" y="5" width="7.8" height="7.8" rx="1"/><path d="M5.5 5V3.8a1 1 0 0 1 1-1h5.8a1 1 0 0 1 1 1v5.8a1 1 0 0 1-1 1H11"/></svg>`,
   winClose: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
+  add: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11"/></svg>`,
 }

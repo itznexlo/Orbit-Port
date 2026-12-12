@@ -27,12 +27,23 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Cache entries read from disk (including those that failed to decode)
+static DISK_READS: AtomicU64 = AtomicU64::new(0);
+/// Cache entries written to disk
+static DISK_WRITES: AtomicU64 = AtomicU64::new(0);
+/// Cache entries that failed to decode and were re-translated
+static DECODE_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Total bytes read from cache
+static BYTES_READ: AtomicU64 = AtomicU64::new(0);
+/// Total bytes written to cache
+static BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
+            tracing::info!("shader cache: initialized with zstd compression");
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
@@ -41,6 +52,56 @@ pub fn use_shader_cache(dir: PathBuf) {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Returns detailed cache statistics.
+pub fn detailed_stats() -> ShaderCacheStats {
+    let hits = HITS.load(Ordering::Relaxed);
+    let misses = MISSES.load(Ordering::Relaxed);
+    let total = hits + misses;
+    let hit_rate = if total > 0 { hits as f64 / total as f64 * 100.0 } else { 0.0 };
+    ShaderCacheStats {
+        hits,
+        misses,
+        total_requests: total,
+        hit_rate_percent: hit_rate,
+        disk_reads: DISK_READS.load(Ordering::Relaxed),
+        disk_writes: DISK_WRITES.load(Ordering::Relaxed),
+        decode_failures: DECODE_FAILURES.load(Ordering::Relaxed),
+        bytes_read: BYTES_READ.load(Ordering::Relaxed),
+        bytes_written: BYTES_WRITTEN.load(Ordering::Relaxed),
+    }
+}
+
+/// Detailed shader cache statistics.
+#[derive(Debug, Clone, Copy)]
+pub struct ShaderCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub total_requests: u64,
+    pub hit_rate_percent: f64,
+    pub disk_reads: u64,
+    pub disk_writes: u64,
+    pub decode_failures: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+}
+
+impl ShaderCacheStats {
+    /// Logs a summary of the cache statistics.
+    pub fn log_summary(&self) {
+        tracing::info!(
+            hits = self.hits,
+            misses = self.misses,
+            hit_rate = format!("{:.1}%", self.hit_rate_percent),
+            disk_reads = self.disk_reads,
+            disk_writes = self.disk_writes,
+            decode_failures = self.decode_failures,
+            bytes_read_mb = format!("{:.2}", self.bytes_read as f64 / 1_048_576.0),
+            bytes_written_mb = format!("{:.2}", self.bytes_written as f64 / 1_048_576.0),
+            "shader cache statistics"
+        );
+    }
 }
 
 /// Probes the host D3D12 device so view-heap limits and host wave width
@@ -191,6 +252,12 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And the host GPU driver version: a driver update must invalidate
+        // the shader cache because the driver may produce different DXIL
+        // for the same input, or fix bugs that change codegen.
+        if let Some(driver_version) = larp_shader::emit::host_driver_version() {
+            hash.update(driver_version.as_bytes());
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -453,15 +520,19 @@ fn cached(
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
+            let bytes_read = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            BYTES_READ.fetch_add(bytes_read, Ordering::Relaxed);
+            DISK_READS.fetch_add(1, Ordering::Relaxed);
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            tracing::trace!(path = %path.display(), bytes = bytes_read, "shader cache: {what}");
             return Ok(shader);
         }
+        DECODE_FAILURES.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }

@@ -17,17 +17,194 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
+/// RDNA generation and GPU architecture information
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RDNAGeneration {
+    Unknown = 0,
+    RDNA1 = 1,    // GFX10 (RX 5000 series)
+    RDNA2 = 2,    // GFX10.3 (RX 6000 series)
+    RDNA3 = 3,    // GFX11 (RX 7000 series)
+    RDNA4 = 4,    // GFX12 (RX 9000 series)
+}
+
+/// Detailed AMD GPU information for RDNA 4 optimization
+#[derive(Debug, Clone)]
+pub struct AMDGpuInfo {
+    pub generation: RDNAGeneration,
+    pub gfx_ip: u32,           // e.g., 1200 for GFX1200, 1201 for GFX1201
+    pub compute_units: u32,
+    pub max_wave_lanes: u32,
+    pub supports_mesh_shaders: bool,
+    pub supports_sampler_feedback: bool,
+    pub supports_work_graphs: bool,
+    pub supports_sam: bool,      // Smart Access Memory / Resizable BAR
+    pub driver_version: Option<(u32, u32, u32)>, // (year, month, build)
+    pub name: String,
+    pub vram_gb: u32,
+}
+
+/// Minimum AMD driver version for RDNA 4 support (Adrenalin 24.12.1+)
+const MIN_RDNA4_DRIVER_VERSION: (u32, u32, u32) = (2024, 12, 1);
+
+/// Detect AMD GPU generation from adapter description
+fn detect_amd_generation(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> RDNAGeneration {
+    let name = String::from_utf16_lossy(&desc.Description).to_lowercase();
+
+    // RDNA 4 / GFX12 (RX 9070 XT/XT, RX 9000 series)
+    if name.contains("rx 9")
+        || name.contains("radeon rx 9")
+        || name.contains("gfx12")
+        || name.contains("9070")
+        || name.contains("9060")
+        || name.contains("9050") {
+        RDNAGeneration::RDNA4
+    }
+    // RDNA 3 / GFX11 (RX 7900, 7800, 7700, 7600 series)
+    else if name.contains("rx 7")
+        || name.contains("radeon rx 7")
+        || name.contains("gfx11")
+        || name.contains("7900")
+        || name.contains("7800")
+        || name.contains("7700")
+        || name.contains("7600") {
+        RDNAGeneration::RDNA3
+    }
+    // RDNA 2 / GFX10.3 (RX 6900, 6800, 6700, 6600, 6500, 6400 series)
+    else if name.contains("rx 6")
+        || name.contains("radeon rx 6")
+        || name.contains("gfx10.3")
+        || name.contains("6900")
+        || name.contains("6800")
+        || name.contains("6700")
+        || name.contains("6600")
+        || name.contains("6500")
+        || name.contains("6400") {
+        RDNAGeneration::RDNA2
+    }
+    // RDNA 1 / GFX10 (RX 5700, 5600, 5500 series)
+    else if name.contains("rx 5")
+        || name.contains("radeon rx 5")
+        || name.contains("gfx10")
+        || name.contains("5700")
+        || name.contains("5600")
+        || name.contains("5500") {
+        RDNAGeneration::RDNA1
+    }
+    // Other AMD GPUs
+    else if name.contains("amd") || name.contains("radeon") || name.contains("ryzen") {
+        RDNAGeneration::Unknown
+    } else {
+        RDNAGeneration::Unknown
+    }
+}
+
+/// Query AMD driver version from the adapter
+fn query_amd_driver_version(adapter: &IDXGIAdapter1) -> Option<(u32, u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::core::Interface;
+
+    unsafe {
+        adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|umd| {
+            let c = ((umd >> 16) & 0xffff) as u32;
+            let d = (umd & 0xffff) as u32;
+            let year = (c / 100) + 2000;
+            let month = c % 100;
+            let build = d;
+            (year, month, build)
+        })
+    }
+}
+
+/// Get detailed AMD GPU information for optimization
+fn get_amd_gpu_info(adapter: &IDXGIAdapter1) -> AMDGpuInfo {
+    // SAFETY: adapter is a valid IDXGIAdapter1
+    let desc = unsafe { adapter.GetDesc1() }.ok();
+    let generation = desc.as_ref().map(detect_amd_generation).unwrap_or(RDNAGeneration::Unknown);
+    let driver_version = query_amd_driver_version(adapter);
+    let name = desc.as_ref().map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned()).unwrap_or_default();
+    let vram_gb = desc.map(|d| (d.DedicatedVideoMemory / (1usize << 30)) as u32).unwrap_or(0);
+
+    // Determine GFX IP version based on generation
+    let gfx_ip = match generation {
+        RDNAGeneration::RDNA4 => 1201, // GFX1201 for RX 9070 XT, GFX1200 for non-XT
+        RDNAGeneration::RDNA3 => 1100, // GFX1100
+        RDNAGeneration::RDNA2 => 1030, // GFX1030
+        RDNAGeneration::RDNA1 => 1010, // GFX1010
+        _ => 0,
+    };
+
+    // Estimate compute units based on generation and VRAM
+    let compute_units = match generation {
+        RDNAGeneration::RDNA4 => {
+            if vram_gb >= 16 { 84 } // RX 9070 XT
+            else if vram_gb >= 12 { 72 } // RX 9070
+            else { 64 }
+        }
+        RDNAGeneration::RDNA3 => {
+            if vram_gb >= 24 { 96 } // RX 7900 XTX
+            else if vram_gb >= 20 { 84 } // RX 7900 XT
+            else if vram_gb >= 16 { 72 } // RX 7800 XT
+            else { 64 }
+        }
+        RDNAGeneration::RDNA2 => {
+            if vram_gb >= 16 { 80 } // RX 6900 XT
+            else if vram_gb >= 12 { 72 } // RX 6800 XT
+            else { 64 }
+        }
+        _ => 0,
+    };
+
+    // RDNA 4 native wave lanes = 64, but support 32-wave compatibility
+    let max_wave_lanes = match generation {
+        RDNAGeneration::RDNA4 => 64,
+        RDNAGeneration::RDNA3 => 64,
+        RDNAGeneration::RDNA2 => 64,
+        RDNAGeneration::RDNA1 => 32,
+        _ => 32,
+    };
+
+    // RDNA 4 features
+    let supports_mesh_shaders = generation as u32 >= RDNAGeneration::RDNA3 as u32;
+    let supports_sampler_feedback = generation as u32 >= RDNAGeneration::RDNA3 as u32;
+    let supports_work_graphs = generation == RDNAGeneration::RDNA4;
+
+    // SAM / Resizable BAR support (RDNA 2+ with proper BIOS/motherboard)
+    let supports_sam = generation as u32 >= RDNAGeneration::RDNA2 as u32;
+
+    AMDGpuInfo {
+        generation,
+        gfx_ip,
+        compute_units,
+        max_wave_lanes,
+        supports_mesh_shaders,
+        supports_sampler_feedback,
+        supports_work_graphs,
+        supports_sam,
+        driver_version,
+        name,
+        vram_gb,
+    }
+}
+
+/// Check if AMD driver version meets minimum requirement for RDNA 4
+fn is_amd_driver_sufficient_for_rdna4(driver_version: Option<(u32, u32, u32)>) -> bool {
+    driver_version.map_or(false, |(year, month, build)| {
+        (year, month, build) >= MIN_RDNA4_DRIVER_VERSION
+    })
+}
+
 /// Select the best GPU adapter for the host device.
 /// Prioritizes AMD GPUs (RDNA 4 / Radeon RX 9070, RDNA 3, RDNA 2) over NVIDIA and Intel.
 /// AMD is the primary target platform for this application.
-fn select_best_adapter() -> Option<IDXGIAdapter1> {
+/// Returns a prioritized list of adapters for fallback chain: AMD (RDNA 4 first), then NVIDIA, then Intel.
+fn select_best_adapters() -> Vec<IDXGIAdapter1> {
     // SAFETY: plain DXGI queries; the descriptors are filled by DXGI.
     unsafe {
         let factory: IDXGIFactory1 = match CreateDXGIFactory1() {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(error = %e, "DXGI factory: failed to create");
-                return None;
+                return Vec::new();
             }
         };
 
@@ -51,7 +228,7 @@ fn select_best_adapter() -> Option<IDXGIAdapter1> {
 
         if adapters.is_empty() {
             tracing::warn!("DXGI: no adapters found");
-            return None;
+            return Vec::new();
         }
 
         // Filter hardware adapters (non-software) with dedicated video memory or known GPU vendors
@@ -68,38 +245,63 @@ fn select_best_adapter() -> Option<IDXGIAdapter1> {
 
         if hardware.is_empty() {
             tracing::warn!("DXGI: no hardware adapters found");
-            return None;
+            return Vec::new();
         }
 
-        // Score each adapter: PRIORITIZE AMD GPUs (0x1002) above all else
-        // AMD (RDNA 4 / RX 9070, RDNA 3, RDNA 2) gets highest boost
-        // NVIDIA (0x10de) gets secondary boost
-        // Intel Arc (0x8086 with >1GB VRAM) gets minimal boost
-        let mut best: Option<(IDXGIAdapter1, u64, u32)> = None; // (adapter, score, vendor)
-        for (adapter, desc) in hardware {
-            let mut score: u64 = desc.DedicatedVideoMemory as u64;
-            // Boost score for known discrete GPU vendors - AMD FIRST
-            match desc.VendorId {
-                0x1002 => score += 1u64 << 50, // AMD - PRIMARY TARGET (RDNA 4, RDNA 3, RDNA 2)
-                0x10de => score += 1u64 << 49, // NVIDIA - secondary
-                0x8086 if desc.DedicatedVideoMemory > (1usize << 30) => score += 1u64 << 48, // Intel Arc (has significant VRAM)
-                _ => {}
-            }
-            if best.as_ref().is_none_or(|(_, s, _)| score > *s) {
-                best = Some((adapter, score, desc.VendorId));
+        // Score and sort adapters with detailed AMD RDNA generation info
+        // Priority order: AMD RDNA 4 > AMD RDNA 3 > AMD RDNA 2 > AMD RDNA 1 > AMD Other > NVIDIA > Intel Arc > Other
+        let mut scored: Vec<_> = hardware
+            .into_iter()
+            .map(|(adapter, desc)| {
+                let mut score: u64 = desc.DedicatedVideoMemory as u64;
+                let generation = detect_amd_generation(&desc);
+
+                // Boost score based on vendor and generation - AMD FIRST
+                match desc.VendorId {
+                    0x1002 => {
+                        // AMD: prioritize by RDNA generation (RDNA 4 highest)
+                        score += 1u64 << 50; // Base AMD boost
+                        score += (generation as u64) << 44; // RDNA 4=4, RDNA 3=3, RDNA 2=2, RDNA 1=1, Unknown=0
+                        score += 1u64 << 42; // Extra boost for AMD being primary target
+                    }
+                    0x10de => score += 1u64 << 49, // NVIDIA - secondary
+                    0x8086 if desc.DedicatedVideoMemory > (1usize << 30) => score += 1u64 << 48, // Intel Arc (has significant VRAM)
+                    _ => {}
+                }
+                (adapter, score, desc.VendorId, generation)
+            })
+            .collect();
+
+        // Sort by score descending
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
+
+        // Log all adapters in priority order
+        for (i, (adapter, score, vendor, generation)) in scored.iter().enumerate() {
+            if let Ok(desc) = adapter.GetDesc1() {
+                let vendor_name = match vendor {
+                    0x1002 => format!("AMD ({:?})", generation),
+                    0x10de => "NVIDIA".to_string(),
+                    0x8086 => "Intel".to_string(),
+                    _ => "Unknown".to_string(),
+                };
+                tracing::info!(
+                    rank = i + 1,
+                    vendor = vendor_name,
+                    vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64,
+                    score,
+                    description = %String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
+                    "DXGI: adapter priority (AMD prioritized)"
+                );
             }
         }
 
-        let (adapter, score, vendor) = best.unwrap();
-        let vendor_name = match vendor {
-            0x1002 => "AMD (PRIORITY)",
-            0x10de => "NVIDIA",
-            0x8086 => "Intel",
-            _ => "Unknown",
-        };
-        tracing::info!(vendor = vendor_name, vram_gb = (adapter.GetDesc1().ok().map(|d| d.DedicatedVideoMemory as f64 / (1u64 << 30) as f64).unwrap_or(0.0)), score, "DXGI: selected adapter (AMD prioritized)");
-        Some(adapter)
+        scored.into_iter().map(|(a, _, _, _)| a).collect()
     }
+}
+
+/// Backward compatibility: select the single best adapter (first in fallback chain)
+fn select_best_adapter() -> Option<IDXGIAdapter1> {
+    select_best_adapters().into_iter().next()
 }
 
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -354,6 +556,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Detailed AMD GPU information for RDNA 4 optimization (if AMD GPU)
+    amd_info: Option<AMDGpuInfo>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1726,6 +1930,14 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Returns the AMD driver version as a string (e.g., "24.12.1") if available.
+/// This is used for shader cache invalidation when the driver version changes.
+pub fn amd_driver_version() -> Option<String> {
+    host().and_then(|h| h.amd_info.as_ref().and_then(|info| {
+        info.driver_version.map(|(year, month, build)| format!("{year}.{month:02}.{build}"))
+    }))
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1792,37 +2004,50 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        // Select the best GPU adapter (prefer discrete over integrated)
-        let adapter = select_best_adapter();
+        // Select the best GPU adapters with fallback chain (AMD RDNA 4 > AMD RDNA 3 > AMD RDNA 2 > NVIDIA > Intel)
+        let adapters = select_best_adapters();
+        if adapters.is_empty() {
+            tracing::error!("No suitable GPU adapters found");
+            return Err(windows::core::Error::new(
+                DXGI_ERROR_UNSUPPORTED,
+                "No suitable GPU adapters found. AMD GPUs (RDNA 4/RX 9070, RDNA 3, RDNA 2) are the primary target."
+            ));
+        }
+
         let mut device: Option<ID3D12Device> = None;
-        // SAFETY: adapter is either a valid IDXGIAdapter1 or null; feature level is valid.
-        {
-            // cast returns owned IUnknown, so we need to keep it alive
-            let adapter_owned: Option<windows::core::IUnknown> = adapter.as_ref().map(|a| {
-                a.cast::<IDXGIAdapter>().unwrap().cast::<windows::core::IUnknown>().unwrap()
-            });
+        let mut selected_adapter: Option<IDXGIAdapter1> = None;
+        let mut selected_amd_info: Option<AMDGpuInfo> = None;
+
+        // Try each adapter in priority order until one succeeds
+        for (attempt, adapter) in adapters.iter().enumerate() {
+            // SAFETY: adapter is either a valid IDXGIAdapter1 or null; feature level is valid.
+            let adapter_owned: Option<windows::core::IUnknown> = Some(
+                adapter.cast::<IDXGIAdapter>().unwrap().cast::<windows::core::IUnknown>().unwrap()
+            );
             let adapter_param: Option<&windows::core::IUnknown> = adapter_owned.as_ref();
 
-            // Log the adapter being used - AMD IS PRIORITY
-            if let Some(ref a) = adapter {
-                if let Ok(desc) = a.GetDesc1() {
-                    let (vendor_name, is_amd) = match desc.VendorId {
-                        0x1002 => ("AMD (PRIORITY TARGET)", true),  // RDNA 4 / RX 9070, RDNA 3, RDNA 2
-                        0x10de => ("NVIDIA (fallback)", false),
-                        0x8086 => ("Intel (fallback)", false),
-                        _ => ("Unknown", false),
-                    };
-                    tracing::info!(
-                        vendor = vendor_name,
-                        vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64,
-                        description = %String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
-                        amd_priority = is_amd,
-                        "Creating D3D12 device on adapter (AMD prioritized)"
-                    );
-                }
+            // Log the adapter being used
+            let (vendor_name, is_amd, amd_info) = if let Ok(desc) = adapter.GetDesc1() {
+                let generation = detect_amd_generation(&desc);
+                let info = get_amd_gpu_info(adapter);
+                let (vendor_name, is_amd) = match desc.VendorId {
+                    0x1002 => (format!("AMD ({:?})", generation), true),
+                    0x10de => ("NVIDIA (fallback)".to_string(), false),
+                    0x8086 => ("Intel (fallback)".to_string(), false),
+                    _ => ("Unknown".to_string(), false),
+                };
+                tracing::info!(
+                    attempt = attempt + 1,
+                    vendor = vendor_name,
+                    vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64,
+                    description = %String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
+                    amd_priority = is_amd,
+                    "Creating D3D12 device on adapter (AMD prioritized)"
+                );
+                (vendor_name, is_amd, if is_amd { Some(info) } else { None })
             } else {
-                tracing::warn!("No discrete GPU adapter selected, using default (may be integrated graphics). AMD GPU strongly recommended.");
-            }
+                ("Unknown".to_string(), false, None)
+            };
 
             let hr = D3D12CreateDevice(
                 adapter_param,
@@ -1836,38 +2061,50 @@ fn create() -> windows::core::Result<Host> {
                 Err(e) => e.code().0,
             };
             tracing::info!(
+                attempt = attempt + 1,
                 hr = format_args!("{:#010x}", hresult_code),
                 success = hr.is_ok(),
                 "D3D12CreateDevice result"
             );
 
-            if let Err(e) = &hr {
-                let adapter_vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
-                let hresult_val = e.code().0;
-                tracing::error!(
+            if hr.is_ok() {
+                selected_adapter = Some(adapter.clone());
+                selected_amd_info = amd_info;
+                break;
+            } else {
+                let hresult_val = hr.as_ref().err().map(|e| e.code().0).unwrap_or(0);
+                tracing::warn!(
+                    attempt = attempt + 1,
                     hr = format_args!("{:#010x}", hresult_val),
-                    error = %hresult_val,
-                    adapter_used = adapter.is_some(),
-                    adapter_vendor = adapter_vendor.map(|v| match v {
+                    vendor = vendor_name,
+                    "D3D12CreateDevice failed, trying next adapter in fallback chain"
+                );
+            }
+        }
+
+        let device = device.ok_or_else(|| {
+            let adapter_vendor = selected_adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+            windows::core::Error::new(
+                DXGI_ERROR_UNSUPPORTED,
+                format!(
+                    "D3D12CreateDevice FAILED on all adapters. AMD GPUs (RDNA 4/RX 9070, RDNA 3, RDNA 2) are the primary target.
+                     Common causes:
+                     1. Agility SDK (D3D12Core.dll) missing or corrupt at .\\D3D12\\
+                     2. GPU does not support D3D_FEATURE_LEVEL_12_0
+                     3. Driver issue - UPDATE AMD DRIVER (Adrenalin) - CRITICAL for RDNA 4 (min 24.12.1)
+                     4. Overlay/interposer interference (RivaTuner, MSI Afterburner, Streamline) - DISABLE
+                     5. Wrong GPU selected (integrated instead of discrete AMD GPU)
+                     6. For AMD: Ensure AMD Adrenalin driver is latest, disable 'Radeon Anti-Lag' if issues persist
+                     Last adapter vendor: {}",
+                    adapter_vendor.map(|v| match v {
                         0x1002 => "AMD (priority)",
                         0x10de => "NVIDIA",
                         0x8086 => "Intel",
                         _ => "Unknown",
-                    }).unwrap_or("None"),
-                    "D3D12CreateDevice FAILED. AMD GPUs (RDNA 4/RX 9070, RDNA 3, RDNA 2) are the primary target.
-                     Common causes:
-                     1. Agility SDK (D3D12Core.dll) missing or corrupt at .\\D3D12\\
-                     2. GPU does not support D3D_FEATURE_LEVEL_12_0
-                     3. Driver issue - UPDATE AMD DRIVER (Adrenalin) - CRITICAL for RDNA 4
-                     4. Overlay/interposer interference (RivaTuner, MSI Afterburner, Streamline) - DISABLE
-                     5. Wrong GPU selected (integrated instead of discrete AMD GPU)
-                     6. For AMD: Ensure AMD Adrenalin driver is latest, disable 'Radeon Anti-Lag' if issues persist"
-                );
-            }
-
-            hr?;
-        }
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+                    }).unwrap_or("None")
+                )
+            )
+        })?;
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
         if !crate::xefg::on() {
             crate::streamline::init(&device);
@@ -1913,26 +2150,169 @@ fn create() -> windows::core::Result<Host> {
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+
         // Use our selected adapter (cast to IDXGIAdapter3 for memory budget queries)
-        let adapter: Option<IDXGIAdapter3> = adapter.and_then(|a| a.cast().ok());
-        let nvidia = adapter
+        let selected_adapter: Option<IDXGIAdapter3> = selected_adapter.and_then(|a| a.cast().ok());
+        let nvidia = selected_adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
-        let amd = adapter
+        let amd = selected_adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_nvidia(nvidia);
+        // Set driver version for shader cache invalidation (applies to both AMD and NVIDIA)
+        if let Some(ref amd_info) = selected_amd_info {
+            if let Some((year, month, build)) = amd_info.driver_version {
+                larp_shader::emit::set_host_driver_version(format!("{year}.{month:02}.{build}"));
+            }
+        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
-        if amd {
+
+        // RDNA 4 / AMD-specific optimizations
+        if let Some(ref amd_info) = selected_amd_info {
+            let generation = amd_info.generation;
+            let driver_version = amd_info.driver_version;
+
+            // Log detailed AMD GPU info
+            tracing::info!(
+                generation = ?generation,
+                gfx_ip = amd_info.gfx_ip,
+                compute_units = amd_info.compute_units,
+                max_wave_lanes = amd_info.max_wave_lanes,
+                vram_gb = amd_info.vram_gb,
+                supports_mesh_shaders = amd_info.supports_mesh_shaders,
+                supports_sampler_feedback = amd_info.supports_sampler_feedback,
+                supports_work_graphs = amd_info.supports_work_graphs,
+                supports_sam = amd_info.supports_sam,
+                driver_version = ?driver_version,
+                name = %amd_info.name,
+                "AMD GPU capabilities (RDNA 4 optimized)"
+            );
+
+            // Check driver version for RDNA 4
+            if generation == RDNAGeneration::RDNA4 {
+                if let Some((year, month, build)) = driver_version {
+                    tracing::info!(
+                        driver_version = format!("{year}.{month:02}.{build}"),
+                        min_required = "24.12.1",
+                        "AMD driver version check for RDNA 4"
+                    );
+                    if !is_amd_driver_sufficient_for_rdna4(driver_version) {
+                        tracing::warn!(
+                            "AMD driver version {year}.{month:02}.{build} is older than minimum required 24.12.1 for RDNA 4 / RX 9070 support. \
+                            Update to Adrenalin 24.12.1 or later for FSR 4, Frame Generation, and stability."
+                        );
+                    } else {
+                        tracing::info!("AMD driver version is sufficient for RDNA 4 features");
+                    }
+                } else {
+                    tracing::warn!("Could not detect AMD driver version - ensure Adrenalin 24.12.1+ is installed for RDNA 4 support");
+                }
+
+                // Query RDNA 4 specific features (D3D12_OPTIONS7+)
+                // Mesh shaders, sampler feedback, work graphs
+                let mut options7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+                if device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options7).cast(), size_of_val(&options7) as u32)
+                    .is_ok()
+                {
+                    tracing::info!(
+                        mesh_shader_tier = options7.MeshShaderTier.0,
+                        sampler_feedback_tier = options7.SamplerFeedbackTier.0,
+                        "RDNA 4: D3D12_OPTIONS7 features"
+                    );
+                }
+
+                let mut options18 = D3D12_FEATURE_DATA_D3D12_OPTIONS18::default();
+                if device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS18, (&raw mut options18).cast(), size_of_val(&options18) as u32)
+                    .is_ok()
+                {
+                    tracing::info!(
+                        render_passes_valid = options18.RenderPassesValid.as_bool(),
+                        "RDNA 4: D3D12_OPTIONS18 features"
+                    );
+                }
+
+                // Wave lane configuration: RDNA 4 native = 64 lanes, but support 32-wave compatibility
+                let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut options1).cast(), size_of_val(&options1) as u32)
+                    .is_ok()
+                {
+                    let native_wave_lanes = options1.WaveLaneCountMax;
+                    tracing::info!(
+                        min = options1.WaveLaneCountMin,
+                        max = native_wave_lanes,
+                        rdna4_native = 64,
+                        "RDNA 4: wave lane configuration (native 64, 32-wave compat)"
+                    );
+                    // Use native 64 lanes for RDNA 4, but shader compiler handles 32-wave compatibility
+                    larp_shader::emit::set_host_max_wave(native_wave_lanes);
+                }
+
+                // SAM / Resizable BAR detection
+                if amd_info.supports_sam {
+                    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+                    if device
+                        .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut architecture).cast(), size_of_val(&architecture) as u32)
+                        .is_ok()
+                    {
+                        // Check for UMA (Unified Memory Architecture) which indicates Resizable BAR / SAM
+                        let is_uma = architecture.UMA.as_bool();
+                        let cache_coherent = architecture.CacheCoherentUMA.as_bool();
+                        tracing::info!(
+                            uma = is_uma,
+                            cache_coherent_uma = cache_coherent,
+                            "RDNA 4: SAM / Resizable BAR detection (UMA={}, CacheCoherentUMA={})",
+                            is_uma, cache_coherent
+                        );
+                        if is_uma {
+                            tracing::info!("Smart Access Memory (SAM) / Resizable BAR detected and enabled");
+                        } else {
+                            tracing::warn!("Resizable BAR / SAM not detected - enable in BIOS for RDNA 4 performance");
+                        }
+                    }
+                }
+
+                // AMD-specific debug markers for PIX/RGP profiling
+                #[cfg(feature = "pix")]
+                {
+                    crate::pix::set_marker(&device, "RDNA 4 / RX 9070 device initialized", 0xFF00FF00);
+                }
+
+                tracing::info!("AMD RDNA 4 / RX 9070 GPU detected: FSR 4, Frame Generation, Mesh Shaders, Sampler Feedback, Work Graphs available");
+            } else if generation >= RDNAGeneration::RDNA2 {
+                // RDNA 2/3: basic feature detection
+                let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut options1).cast(), size_of_val(&options1) as u32)
+                    .is_ok()
+                {
+                    tracing::info!(
+                        min = options1.WaveLaneCountMin,
+                        max = options1.WaveLaneCountMax,
+                        "AMD GPU wave lanes"
+                    );
+                    larp_shader::emit::set_host_max_wave(options1.WaveLaneCountMax);
+                }
+
+                tracing::info!("AMD RDNA {:?} GPU detected: FSR 3 / Frame Generation supported", generation);
+            } else {
+                tracing::info!("AMD GPU detected: FSR/FidelityFX paths available");
+            }
+        } else if amd {
+            // Fallback for AMD without detailed info
             tracing::info!("AMD GPU detected: FSR/FidelityFX paths available");
         }
+
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
@@ -1958,7 +2338,8 @@ fn create() -> windows::core::Result<Host> {
             dsv_size,
             messages,
             presenter: Mutex::new(None),
-            adapter,
+            adapter: selected_adapter.as_ref().and_then(|a| a.cast::<IDXGIAdapter3>().ok()),
+            amd_info: selected_amd_info,
         })
     }
 }

@@ -161,9 +161,11 @@ export class AMDSettingsPanel {
   }
 
   private fallbackRDNADetection(): void {
-    if (!hardware?.gpu) return
+    if (!hardware?.gpu?.length) return
 
-    const gpu = hardware.gpu.toLowerCase()
+    const primaryGpu = hardware.gpu[0]
+    const gpuName = primaryGpu?.name ?? ''
+    const gpu = gpuName.toLowerCase()
     let rdnaGen = 0
     let isRdna4 = false
 
@@ -184,7 +186,7 @@ export class AMDSettingsPanel {
     this.rdnaInfo = {
       isRdna4,
       rdnaGen,
-      gpuName: hardware.gpu,
+      gpuName,
       vramGB,
       computeUnits: this.estimateComputeUnits(gpu, vramGB),
       maxBoostClock: this.estimateBoostClock(rdnaGen),

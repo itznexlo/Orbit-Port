@@ -2793,6 +2793,8 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The host GPU driver version string (e.g., "24.12.1") for cache invalidation.
+static HOST_DRIVER_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
 /// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
@@ -2803,6 +2805,18 @@ pub fn set_host_nvidia(on: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets the host GPU driver version for shader cache invalidation.
+/// Called once during host device creation.
+pub fn set_host_driver_version(version: String) {
+    let _ = HOST_DRIVER_VERSION.set(version);
+}
+
+/// Returns the host GPU driver version string (e.g., "24.12.1") if set.
+/// Used as part of the shader cache key to invalidate on driver changes.
+pub fn host_driver_version() -> Option<&'static str> {
+    HOST_DRIVER_VERSION.get().map(|s| s.as_str())
 }
 
 #[cfg(test)]

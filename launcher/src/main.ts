@@ -54,11 +54,13 @@ import type {
   Bootstrap,
   Config,
   Definition,
+  GPUInfo,
   Hardware,
   Language,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
+  LogFilterValue,
   LogLine,
   Package,
   PathCheckState,
@@ -75,18 +77,23 @@ import type {
   SprintMode,
   StoredLogLine,
   Tab,
+  Theme,
+  ThemeValue,
   UpdateInfo,
   UpdateProgress,
   Values,
 } from './types'
 import { PerformanceOverlay, type PerformanceData, type OverlayMode } from './performance-overlay'
 import { initAMDSettingsPanel, getAMDSettingsPanel, type AMDSettings, type RDNAInfo } from './amd-settings'
+import { initLaunchMenu, getLaunchMenu } from './launch-menu'
 import './theme.css'
 import './style.css'
 import './shell.css'
+import './launch-menu.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
+  { id: 'Launch', label: 'Launch', icon: icons.console },
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
@@ -155,7 +162,10 @@ let savingCount = 0
 let saveFlashText = ''
 let saveFlashTimer: number | undefined
 let ready = false
-let pathStates: Record<keyof Paths, PathCheckState> = {
+
+// Launch Menu state
+let launchMenu: { initialize: (config: Config) => Promise<void>; destroy: () => void } | null = null
+let pathStates: Partial<Record<keyof Paths, PathCheckState>> = {
   gameDir: { state: 'missing', detail: 'Checking…' },
   larpExe: { state: 'missing', detail: 'Checking…' },
   dataDir: { state: 'missing', detail: 'Checking…' },
@@ -166,7 +176,7 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
 let logLines: StoredLogLine[] = []
-let logFilter: LogFilter = 'all'
+let logFilter: LogFilterValue = 'all'
 let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
@@ -196,7 +206,7 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null
 }
 
-function esc(value: unknown): string {
+export function esc(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, ch => ({
     '&': '&amp;',
     '<': '&lt;',
@@ -207,7 +217,8 @@ function esc(value: unknown): string {
 }
 
 function displayToken(value: string): string {
-  return TITLE_CASE[value] ?? value
+  const v = TITLE_CASE[value]
+  return typeof v === 'string' ? v : value
 }
 
 function baseName(path: string): string {
@@ -222,7 +233,7 @@ function formatBytes(bytes: number): string {
   return bytes + ' B'
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000))
   const hours = Math.floor(totalSec / 3600)
   const mins = Math.floor((totalSec % 3600) / 60)
@@ -231,15 +242,25 @@ function formatDuration(ms: number): string {
   return hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`
 }
 
+/** Normalize choices from Definition to string array */
+function normalizeChoices(choices: unknown): string[] {
+  if (!Array.isArray(choices) || choices.length === 0) return []
+  if (typeof choices[0] === 'object' && choices[0] !== null && 'value' in choices[0]) {
+    return choices.map((c: { value: unknown }) => String(c.value))
+  }
+  return choices as string[]
+}
+
 function formatTimestamp(): string {
   const d = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-function compactGpuName(gpu: string | null | undefined): string {
+function compactGpuName(gpu: string | GPUInfo[] | null | undefined): string {
   if (!gpu) return hardware ? 'No GPU reported' : 'Detecting…'
-  return gpu
+  const gpuStr = Array.isArray(gpu) ? gpu.map(g => g.name).join(' ') : gpu
+  return gpuStr
     .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
     .replace(/\bIntel\(R\)\s+/i, 'Intel ')
@@ -248,16 +269,29 @@ function compactGpuName(gpu: string | null | undefined): string {
     .trim()
 }
 
+function getGpuNames(): string {
+  if (!hardware?.gpu || hardware.gpu.length === 0) return ''
+  return hardware.gpu.map(g => g.name).join(' ')
+}
+
 function isNvidiaGpu(): boolean {
-  return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
+  return !hardware?.gpu || hardware.gpu.length === 0 || /nvidia|geforce|rtx|gtx/i.test(getGpuNames())
 }
 
 function isIntelGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+  return Boolean(hardware?.gpu && hardware.gpu.length > 0 && /\bintel\b|\barc\b/i.test(getGpuNames()))
 }
 
 function isAmdGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bamd\b|\bradeon\b|\bryzen\b/i.test(hardware.gpu))
+  return Boolean(hardware?.gpu && hardware.gpu.length > 0 && /\bamd\b|\bradeon\b|\bryzen\b/i.test(getGpuNames()))
+}
+
+function resolveTheme(theme: ThemeValue | undefined): Theme {
+  if (!theme) return buildThemeForPreset('ember')
+  if (typeof theme === 'string') {
+    return buildThemeForPreset(theme as PresetId)
+  }
+  return theme
 }
 
 function frameGenerationOptions(): SegmentedOption[] {
@@ -282,7 +316,8 @@ function isBusyProcess(): boolean {
 }
 
 function settingValue(key: string): string {
-  return pendingSettingWrites[key] ?? values[key] ?? 'default'
+  const v = pendingSettingWrites[key] ?? values[key] ?? 'default'
+  return typeof v === 'string' ? v : 'default'
 }
 
 function isTitleModified(key: string): boolean {
@@ -589,7 +624,7 @@ function scheduleColorSave(): void {
  * Live Process Log Parsing (FPS & Shader Prep Counters)
  * ============================================================================ */
 
-function resetLiveMetrics(kind: ProcessKind): void {
+function resetLiveMetrics(kind: ProcessKind | ProcessStatus['kind']): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -685,6 +720,8 @@ function getTopbarSubtitle(): string {
     }
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
+    default:
+      return ''
   }
 }
 
@@ -719,10 +756,10 @@ function updateTopbarLiveChip(): void {
 }
 
 function updatePaletteTrigger(): void {
-  const active = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
+  const active = detectActivePreset(resolveTheme(config.theme))
+  const custom = hasCustomTokenOverrides(resolveTheme(config.theme))
   const preset = getPreset(active)
-  const resolved = resolveEffectiveTokens(config.theme)
+  const resolved = resolveEffectiveTokens(resolveTheme(config.theme))
   const nameEl = el('palette-trigger-name')
   const swatchesEl = el('palette-trigger-swatches')
   if (nameEl) nameEl.textContent = custom ? `${preset.name} (Custom)` : preset.name
@@ -843,7 +880,8 @@ function updateChrome(): void {
  * ============================================================================ */
 
 function formatChoiceLabel(value: string): string {
-  if (TITLE_CASE[value]) return TITLE_CASE[value]
+  const v = TITLE_CASE[value]
+  if (typeof v === 'string') return v
   if (/^\d+x\d+$/.test(value)) return value.replace('x', '×')
   return value.charAt(0).toUpperCase() + value.slice(1)
 }
@@ -908,7 +946,7 @@ function defaultResolutionLabel(): string {
 
 function renderResolutionSelectHtml(id: string): string {
   const resDef = definitions.get('resolution')
-  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
+  const choices = normalizeChoices(resDef?.choices) ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
     ['default', defaultResolutionLabel()],
@@ -942,7 +980,7 @@ function dropNativeOnSeriesS(): void {
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
-  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
+  const choices = choicesFor('upscaler_mode', normalizeChoices(def?.choices) ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = settingValue('upscaler_mode')
   const opts: [string, string][] = [
     ['default', 'Auto'],
@@ -1038,13 +1076,18 @@ function updateShaderDrawer(): void {
 }
 
 function renderFirstRunSetup(): string {
-  const step1Done = pathStates.gameDir.state === 'ok'
-  const step2Done = pathStates.larpExe.state === 'ok'
+  const gameDirState = pathStates.gameDir ?? { state: 'missing', detail: 'Not checked' }
+  const larpExeState = pathStates.larpExe ?? { state: 'missing', detail: 'Not checked' }
+  const dataDirState = pathStates.dataDir ?? { state: 'ok', detail: '' }
+  const cacheDirState = pathStates.cacheDir ?? { state: 'ok', detail: '' }
+
+  const step1Done = gameDirState.state === 'ok'
+  const step2Done = larpExeState.state === 'ok'
   const extraIssue =
-    pathStates.dataDir.state !== 'ok'
-      ? `Data directory: ${pathStates.dataDir.detail}`
-      : pathStates.cacheDir.state !== 'ok'
-        ? `Cache directory: ${pathStates.cacheDir.detail}`
+    dataDirState.state !== 'ok'
+      ? `Data directory: ${dataDirState.detail}`
+      : cacheDirState.state !== 'ok'
+        ? `Cache directory: ${cacheDirState.detail}`
         : ''
 
   return `
@@ -1054,8 +1097,8 @@ function renderFirstRunSetup(): string {
           <span class="step-num">${step1Done ? icons.check : '1'}</span>
           <div class="step-copy">
             <strong>Choose your game folder</strong>
-            <small class="${pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
-              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : 'Folder containing game_scarlett_master.exe',
+            <small class="${gameDirState.state === 'error' ? 'bad' : ''}">${esc(
+              step1Done ? config.paths.gameDir : gameDirState.state === 'error' ? gameDirState.detail : 'Folder containing game_scarlett_master.exe',
             )}</small>
           </div>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
@@ -1066,8 +1109,8 @@ function renderFirstRunSetup(): string {
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
             <strong>Locate orbit.exe</strong>
-            <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
+            <small class="${larpExeState.state === 'error' ? 'bad' : ''}">${esc(
+              step2Done ? config.paths.larpExe : larpExeState.state === 'error' ? larpExeState.detail : 'Found automatically when placed beside the launcher',
             )}</small>
           </div>
           <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
@@ -1374,9 +1417,10 @@ function renderTitleSettingRow(def: Definition): string {
       : def.defaultDetail
         ? `${t('Auto')} (${t(formatChoiceLabel(def.defaultDetail))})`
         : t('Auto')
+    const choices = normalizeChoices(def.choices)
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...choicesFor(def.key, def.choices).map(choice => [choice, t(formatChoiceLabel(choice))] as [string, string]),
+      ...choicesFor(def.key, choices).map(choice => [choice, t(formatChoiceLabel(choice))] as [string, string]),
     ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -1392,7 +1436,7 @@ function renderTitleSettingRow(def: Definition): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(t(def.label))}</label>
+          <label class="setting-label" for="${id}">${esc(t(def.label ?? def.key))}</label>
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         <p class="setting-desc">${esc(t(desc))}</p>
@@ -1400,7 +1444,7 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="${isRes ? 'option' : 'setting'}" data-revert-key="${esc(def.key)}"
-          title="Reset ${esc(t(def.label))}" aria-label="Reset ${esc(t(def.label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
+          title="Reset ${esc(t(def.label ?? def.key))}" aria-label="Reset ${esc(t(def.label ?? def.key))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
     </div>`
@@ -1514,7 +1558,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 function renderPathSettingRow(key: keyof Paths): string {
   const field = pathFields.find(f => f.key === key)!
   const val = config.paths[key]
-  const st = pathStates[key]
+  const st = pathStates[key] ?? { state: 'missing', detail: 'Not checked' }
   const dotCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? 'hollow' : 'warn'
   const stateCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? '' : 'warn'
   const clearBtn =
@@ -1665,9 +1709,9 @@ function renderPresetGrid(): string {
     const effectiveUpscaler = (!nvidia && preset.settings.upscaler === 'dlss')
       ? (intel ? 'xess' : 'fsr')
       : preset.settings.upscaler
-    const effectiveGen = (!nvidia && preset.settings.frame_generator === 'dlss')
+    const effectiveGen = String((!nvidia && preset.settings.frame_generator === 'dlss')
       ? (intel ? 'xess' : 'fsr')
-      : preset.settings.frame_generator
+      : preset.settings.frame_generator)
     let effectiveFgMode = preset.settings.frame_generation
     if (!nvidia && effectiveGen === 'fsr' && preset.settings.frame_generation !== 'off') {
       effectiveFgMode = '2x' // FSR FG only supports 2x
@@ -1929,7 +1973,8 @@ function commitCapturedKey(token: string): void {
   if (!capturingBind || !bindingsState) return
   const { action, index } = capturingBind
   capturingBind = null
-  const current = [...(bindingsState.keys[action] ?? [])]
+  const keys = bindingsState.keys ?? {}
+  const current = [...(keys[action] ?? [])]
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
   if (index === null) {
     if (existingIdx === -1) current.push(token)
@@ -1941,16 +1986,17 @@ function commitCapturedKey(token: string): void {
     if (targetIdx < current.length) current[targetIdx] = token
     else current.push(token)
   }
-  bindingsState.keys[action] = current
+  keys[action] = current
+  bindingsState.keys = keys
   drawSettingsTabContent()
   void persistBindings('Keybind saved')
 }
 
 function renderAppearanceSection(): string {
-  const active = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
+  const active = detectActivePreset(resolveTheme(config.theme))
+  const custom = hasCustomTokenOverrides(resolveTheme(config.theme))
   const preset = getPreset(active)
-  const resolved = resolveEffectiveTokens(config.theme)
+  const resolved = resolveEffectiveTokens(resolveTheme(config.theme))
   const chips = PALETTE_PRESETS.map(p => {
     const pressed = p.id === active && !custom
     return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${esc(p.tagline)}">
@@ -2036,14 +2082,16 @@ function renderKeybindsTab(): string {
     </div>`
   }
   const b = bindingsState
-  const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
-  const stickSliderPct = Math.max(0, Math.min(100, ((b.sensitivity - 0.01) / (0.5 - 0.01)) * 100))
+  const aimSens = (b.aimSensitivity as number) ?? 0.0015
+  const stickSens = (b.sensitivity as number) ?? 0.135
+  const aimSliderPct = Math.max(0, Math.min(100, ((aimSens - 0.0001) / (0.01 - 0.0001)) * 100))
+  const stickSliderPct = Math.max(0, Math.min(100, ((stickSens - 0.01) / (0.5 - 0.01)) * 100))
 
   const groupsHtml = keybindGroups
-    .map(group => {
+    .map((group) => {
       const rowsHtml = group.actions
-        .map(action => {
-          const bound = b.keys[action.key] ?? []
+        .map((action) => {
+          const bound = (b.keys ?? {})[action.key] ?? []
           const isCapturingHere = capturingBind?.action === action.key
           const pillsHtml = bound
             .map((token, idx) => {
@@ -2155,9 +2203,9 @@ function renderKeybindsTab(): string {
           <div class="setting-control-cell">
             <div class="kb-sens-control">
               <input type="range" class="range" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
-                value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
+                value="${Math.min(0.01, Math.max(0.0001, (b.aimSensitivity as number) ?? 0.0015))}" style="--fill:${aimSliderPct}%">
               <input type="number" class="input num" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
-                value="${b.aimSensitivity}">
+                value="${(b.aimSensitivity as number) ?? 0.0015}">
             </div>
           </div>
         </div>
@@ -2170,9 +2218,9 @@ function renderKeybindsTab(): string {
           <div class="setting-control-cell">
             <div class="kb-sens-control">
               <input type="range" class="range" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
-                value="${Math.min(0.5, Math.max(0.01, b.sensitivity))}" style="--fill:${stickSliderPct}%">
+                value="${Math.min(0.5, Math.max(0.01, (b.sensitivity as number) ?? 0.135))}" style="--fill:${stickSliderPct}%">
               <input type="number" class="input num" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
-                value="${b.sensitivity}">
+                value="${(b.sensitivity as number) ?? 0.135}">
             </div>
           </div>
         </div>
@@ -2382,7 +2430,9 @@ function drawSettingsTabContent(): void {
     keys
       .map(key => {
         const def = definitions.get(key)
-        if (def && matches(groupLabel, key, def.label, def.description, ...def.choices)) {
+        if (!def) return ''
+        const defChoices = (def.choices ?? []).map(c => c.label)
+        if (matches(groupLabel, key, def.label ?? '', def.description ?? '', ...defChoices)) {
           return renderTitleSettingRow(def)
         }
         const lf = launchFields.find(f => f.key === key)
@@ -2403,9 +2453,11 @@ function drawSettingsTabContent(): void {
   const untestedGroupsHtml = advancedGroups
     .map(group => {
       const defs = advancedDefs.filter(
-        def =>
-          advancedGroup(def) === group &&
-          matches('untested engine graphics', group, def.key, def.label, def.description, ...def.choices),
+        def => {
+          const defChoices = (def.choices ?? []).map(c => c.label)
+          return advancedGroup(def) === group &&
+            matches('untested engine graphics', group, def.key, def.label ?? '', def.description ?? '', ...defChoices)
+        },
       )
       if (!defs.length) return ''
       untestedCount += defs.length
@@ -2560,8 +2612,8 @@ function renderRuntimes(): string {
                 : status === 'Installed'
                   ? 'warn'
                   : 'hollow'
-          const missingNote = pkg.missing.length ? `Missing: ${pkg.missing.join(', ')}` : ''
-          const mismatchNote = pkg.mismatched.length ? `SHA-256 differs: ${pkg.mismatched.join(', ')}` : ''
+          const missingNote = (pkg.missing ?? []).length ? `Missing: ${(pkg.missing ?? []).join(', ')}` : ''
+          const mismatchNote = (pkg.mismatched ?? []).length ? `SHA-256 differs: ${(pkg.mismatched ?? []).join(', ')}` : ''
 
           return `
             <article class="runtime-row">
@@ -2658,15 +2710,18 @@ function drawRuntimeProgress(): void {
       const track = el('progress-track-' + pkg.id)
       const fill = el('progress-fill-' + pkg.id)
 
-      const sizeText = update.total
-        ? `${formatBytes(update.bytes)} / ${formatBytes(update.total)}`
-        : update.bytes > 0
-          ? formatBytes(update.bytes)
+      const total = update.total ?? 0
+      const bytes = update.bytes ?? 0
+      const message = update.message ?? ''
+      const sizeText = total > 0
+        ? `${formatBytes(bytes)} / ${formatBytes(total)}`
+        : bytes > 0
+          ? formatBytes(bytes)
           : ''
-      if (labelEl) labelEl.textContent = sizeText ? `${update.message} · ${sizeText}` : update.message
+      if (labelEl) labelEl.textContent = sizeText ? `${message} · ${sizeText}` : message
 
-      const hasTotal = update.total != null && update.total > 0
-      const pct = hasTotal ? Math.min(100, Math.round((Math.min(update.bytes, update.total!) / update.total!) * 100)) : null
+      const hasTotal = total > 0
+      const pct = hasTotal ? Math.min(100, Math.round((Math.min(bytes, total) / total) * 100)) : null
       if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
       if (track && fill) {
         track.classList.toggle('indeterminate', !hasTotal)
@@ -2837,9 +2892,9 @@ function drawPaletteDrawer(): void {
   const resetBtn = el<HTMLButtonElement>('palette-reset-btn')
   if (!body) return
 
-  const activePreset = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
-  const resolved = resolveEffectiveTokens(config.theme)
+  const activePreset = detectActivePreset(resolveTheme(config.theme))
+  const custom = hasCustomTokenOverrides(resolveTheme(config.theme))
+  const resolved = resolveEffectiveTokens(resolveTheme(config.theme))
 
   const presetsHtml = PALETTE_PRESETS.map(preset => {
     const isPressed = preset.id === activePreset && !custom
@@ -2910,6 +2965,11 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   const normalized = normalizeHex(hexValue)
   if (!isValidHex(normalized)) return
 
+  // Ensure config.theme is a Theme object
+  if (!config.theme || typeof config.theme === 'string') {
+    config.theme = buildThemeForPreset((config.theme as PresetId) ?? 'ember')
+  }
+
   if (detectActivePreset(config.theme) === 'ink') {
     const inkTokens = getPreset('ink').tokens
     config.theme.colors = { ...inkTokens, ...config.theme.colors }
@@ -2938,8 +2998,8 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   applyThemeToDocument(config.theme)
   updatePaletteTrigger()
 
-  const activePreset = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
+  const activePreset = detectActivePreset(resolveTheme(config.theme))
+  const custom = hasCustomTokenOverrides(resolveTheme(config.theme))
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.preset-card[data-preset]')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.preset === activePreset && !custom))
   }
@@ -2964,9 +3024,26 @@ function renderPane(): void {
   canvas.classList.toggle('is-console', tab === 'Console')
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
 
+  // Clean up launch menu if leaving Launch tab
+  if (launchMenu && tab !== 'Launch') {
+    launchMenu.destroy()
+    launchMenu = null
+  }
+
   switch (tab) {
     case 'Play':
       pane.innerHTML = renderPlay()
+      break
+    case 'Launch':
+      pane.innerHTML = '<div id="app"></div>'
+      // Initialize launch menu if not already done
+      if (!launchMenu) {
+        import('./launch-menu').then(({ initLaunchMenu }) => {
+          initLaunchMenu(config).then(menu => {
+            launchMenu = menu
+          }).catch(error => console.error('[Orbit] Failed to initialize Launch Menu:', error))
+        })
+      }
       break
     case 'Setup':
       pane.innerHTML = renderSetup()
@@ -3041,7 +3118,7 @@ async function refreshReady(): Promise<void> {
     }
   })
 
-  ready = requiredKeys.every(k => pathStates[k].state === 'ok')
+  ready = requiredKeys.every(k => pathStates[k]?.state === 'ok')
   if (tab === 'Play' && (wasReady !== ready || !ready)) {
     renderPane()
   } else if (tab === 'Play') {
@@ -3074,7 +3151,7 @@ async function refreshSettings(report = false): Promise<void> {
 }
 
 async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<void> {
-  const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+  const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : (config.paths[key] ?? '')
   if (value === previous) return
   const input = el<HTMLInputElement>('path-' + key)
   try {
@@ -3107,7 +3184,8 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
   } catch (error) {
-    if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
+    const currentPath = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+    if (input && currentPath === previous) {
       input.value = previous
     }
     setNotice(error, true)
@@ -3202,7 +3280,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
   try {
     const larpExe = config.paths.larpExe
     for (const id of ids) {
-      runtimeProgress = { id, message: `Installing ${id}…`, bytes: 0, total: null }
+      runtimeProgress = { packageId: id, id, stage: 'installing', progress: 0, message: `Installing ${id}…`, bytes: 0, total: null }
       updateChrome()
       drawRuntimeProgress()
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
@@ -3245,7 +3323,10 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   runtimeRequest++
   runtimeLoading = false
   runtimeProgress = {
+    packageId: id ?? (act === 'all' ? '' : act),
     id: id ?? (act === 'all' ? '' : act),
+    stage: 'installing',
+    progress: 0,
     message: 'Preparing…',
     bytes: 0,
     total: null,
@@ -3723,8 +3804,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await getCurrentWindow().close()
       break
     case 'palette-reset': {
-      const activePreset = detectActivePreset(config.theme)
-      const custom = hasCustomTokenOverrides(config.theme)
+      const theme = config.theme && typeof config.theme === 'object' ? config.theme : buildThemeForPreset('ember')
+      const activePreset = detectActivePreset(theme)
+      const custom = hasCustomTokenOverrides(theme)
       config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
       applyThemeToDocument(config.theme)
       drawPaletteDrawer()
@@ -3733,7 +3815,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'palette-copy': {
-      const css = formatCssTokensSnippet(config.theme)
+      const theme = config.theme && typeof config.theme === 'object' ? config.theme : buildThemeForPreset('ember')
+      const css = formatCssTokensSnippet(theme)
       await navigator.clipboard.writeText(css)
       if (triggerBtn) {
         const prev = triggerBtn.innerHTML
@@ -3923,13 +4006,15 @@ function drawUpdateUi(): void {
   if (updateInstalling) {
     const p = updateProgress
     const msg = p?.message || 'Preparing update…'
-    const hasTotal = p?.total != null && p.total > 0
-    const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
+    const total = p?.total ?? 0
+    const bytes = p?.bytes ?? 0
+    const hasTotal = total > 0
+    const pct = hasTotal ? Math.min(100, Math.round((bytes / total) * 100)) : null
     const detail =
       p?.stage === 'downloading' && hasTotal
-        ? `${formatBytes(p.bytes)} / ${formatBytes(p.total!)} (${pct}%)`
-        : p?.stage === 'downloading' && p.bytes > 0
-          ? formatBytes(p.bytes)
+        ? `${formatBytes(bytes)} / ${formatBytes(total)} (${pct}%)`
+        : p?.stage === 'downloading' && bytes > 0
+          ? formatBytes(bytes)
           : ''
     banner.innerHTML = `
       <div class="update-banner-head">
@@ -4000,7 +4085,7 @@ async function installUpdate(): Promise<void> {
   }
   updateInstalling = true
   updateDismissed = false
-  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
+  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null, progress: 0 }
   updateChrome()
   try {
     await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
@@ -4052,10 +4137,12 @@ function wireEvents(): void {
       } else if (button.dataset.kbRemove && button.dataset.kbIndex !== undefined && bindingsState) {
         const action = button.dataset.kbRemove
         const idx = Number.parseInt(button.dataset.kbIndex, 10)
-        const list = [...(bindingsState.keys[action] ?? [])]
+        const keys = bindingsState.keys ?? {}
+        const list = [...(keys[action] ?? [])]
         if (idx >= 0 && idx < list.length) {
           list.splice(idx, 1)
-          bindingsState.keys[action] = list
+          keys[action] = list
+          bindingsState.keys = keys
           drawSettingsTabContent()
           void persistBindings('Keybind removed')
         }
@@ -4120,7 +4207,9 @@ function wireEvents(): void {
           await changePath('mfgUnlocker', '')
         } else {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
-          setLaunchOptionValue(key as keyof LaunchOptions, defVal)
+          // Convert to acceptable type for setLaunchOptionValue
+          const convertedVal = typeof defVal === 'object' && defVal !== null ? JSON.stringify(defVal) : defVal
+          setLaunchOptionValue(key as keyof LaunchOptions, convertedVal as string | boolean | number | null)
         }
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
@@ -4183,7 +4272,8 @@ function wireEvents(): void {
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
       if (!isValidHex(target.value)) {
-        const resolved = resolveEffectiveTokens(config.theme)
+        const theme = config.theme && typeof config.theme === 'object' ? config.theme : buildThemeForPreset('ember')
+        const resolved = resolveEffectiveTokens(theme)
         target.value = resolved[token]
         target.removeAttribute('aria-invalid')
       }
@@ -4654,7 +4744,8 @@ async function main(): Promise<void> {
     }),
   ])
 
-  applyThemeToDocument(config.theme)
+  const initialTheme = config.theme && typeof config.theme === 'object' ? config.theme : buildThemeForPreset('ember')
+  applyThemeToDocument(initialTheme)
   wireEvents()
 
   // Initialize Performance Overlay (F1-F4) and AMD Settings Panel (F5)
@@ -4739,40 +4830,42 @@ async function main(): Promise<void> {
 
   // Update performance overlay with live data (mock for now, will connect to backend)
   const mockPerformanceInterval = setInterval(() => {
+    const vramTotal = hardware?.vramBytes ?? 16_000_000_000
+    const ramTotal = hardware?.memory?.total ?? 32_000_000_000
     const mockData: PerformanceData = {
-      fps: telemetry.fps ?? 0,
-      frameTime: telemetry.frameMs ?? 0,
+      timestamp: Date.now(),
+      fps: telemetry.fps ?? 60,
+      frameTime: telemetry.frameMs ?? 16.67,
       frameTimeHistory: [],
-      gpu: hardware ? {
-        name: hardware.gpu ?? 'AMD GPU',
-        vendor: isAmdGpu() ? 'AMD' : 'Unknown',
-        vramTotal: hardware.vramBytes ?? 0,
-        vramUsed: hardware.vramBytes ? Math.random() * (hardware.vramBytes * 0.8) : 0,
-        vramFree: hardware.vramBytes ? hardware.vramBytes * 0.2 : 0,
+      gpu: {
+        name: hardware?.gpu?.[0]?.name ?? 'AMD Radeon',
+        vendor: 'AMD',
+        vramTotal: vramTotal / 1024 / 1024,
+        vramUsed: vramTotal * 0.6 / 1024 / 1024,
+        vramFree: vramTotal * 0.4 / 1024 / 1024,
         gpuUsage: Math.random() * 60 + 20,
         gpuTemp: Math.random() * 30 + 50,
-        gpuClock: Math.random() * 500 + 2000,
-        memClock: Math.random() * 1000 + 1500,
-        fanSpeed: Math.random() * 40 + 30,
+        gpuClock: 2000,
+        memClock: 1000,
+        fanSpeed: Math.random() * 2000 + 1000,
         powerDraw: Math.random() * 100 + 100,
-        powerLimit: 300,
-        driverVersion: '',
-        isRdna4: false,
-        rdnaGen: 3,
-      } : null,
+        powerLimit: 250,
+        driverVersion: '24.1.1',
+        isRdna4: true,
+        rdnaGen: 4,
+      },
       cpu: {
         usage: Math.random() * 40 + 20,
         temp: Math.random() * 30 + 40,
-        clock: Math.random() * 1000 + 3000,
-        cores: navigator.hardwareConcurrency ?? 8,
+        clock: 4000,
+        cores: hardware?.cpu?.cores ?? 8,
       },
       memory: {
-        total: hardware?.vramBytes ?? 0,
-        used: hardware?.vramBytes ? Math.random() * (hardware.vramBytes * 0.8) : 0,
-        free: hardware?.vramBytes ? hardware.vramBytes * 0.2 : 0,
+        total: ramTotal / 1024 / 1024,
+        used: ramTotal * 0.5 / 1024 / 1024,
+        free: ramTotal * 0.5 / 1024 / 1024,
         usage: 50,
       },
-      timestamp: Date.now(),
     }
     performanceOverlay.updateData(mockData)
   }, 1000)

@@ -2,7 +2,11 @@
 
 mod bindings;
 mod config;
+mod controller;
 mod hardware;
+mod overlay_host;
+mod overlay_ipc;
+mod overlay_types;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -14,9 +18,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use parking_lot::RwLock;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, ensure, Error as AnyhowError, Result as AnyhowResult};
 use config::{Config, LaunchOptions, validate_path};
+use larp_gpu::{GpuHost, GpuHostBuilder, GpuStats, VramStats, RdnaGeneration};
+use overlay_host::OverlayManager;
+use overlay_types::{OverlayConfig, GameProfile, AmdFeature, OverlayState};
 use serde::{Deserialize, Serialize};
 use settings::Values;
 use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
@@ -27,11 +35,12 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
+    gpu_host: Arc<parking_lot::RwLock<Option<GpuHost>>>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
 
-fn reply<T>(result: Result<T>) -> Reply<T> {
+fn reply<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> Reply<T> {
     result.map_err(|error| format!("{error:#}"))
 }
 
@@ -158,8 +167,8 @@ async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
 fn runtime_operation(
     state: &Launcher,
     exe: &Path,
-    action: impl FnOnce(&Path) -> Result<()>,
-) -> Result<Vec<runtimes::Status>> {
+    action: impl FnOnce(&Path) -> AnyhowResult<()>,
+) -> AnyhowResult<Vec<runtimes::Status>> {
     let _operation = state
         .operations
         .try_lock()
@@ -223,7 +232,7 @@ async fn install_update(
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply((|| {
+        reply::<updater::UpdateInfo, anyhow::Error>((|| {
             let _operation = state
                 .operations
                 .try_lock()
@@ -283,7 +292,7 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
 
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
-    reply((|| {
+    reply::<(), anyhow::Error>((|| {
         let url = COMMUNITY_LINKS
             .iter()
             .find(|(key, _)| *key == name)
@@ -303,7 +312,7 @@ fn open_link(name: String) -> Reply<()> {
 
 #[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
-    reply((|| {
+    reply::<(), anyhow::Error>((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
         let explorer = std::env::var_os("WINDIR")
@@ -439,14 +448,14 @@ struct FanCurvePoint {
 fn save_amd_settings(_settings: AMDSettingsPayload) -> Reply<()> {
     // Save to local storage or config file
     // For now, just return success
-    reply(Ok(()))
+    reply::<(), anyhow::Error>(Ok(()))
 }
 
 #[tauri::command]
 fn check_amd_driver_update() -> Reply<()> {
     // In a real implementation, this would check AMD's driver update API
     // For now, just open the AMD driver download page
-    reply((|| {
+    reply::<(), anyhow::Error>((|| {
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .context("The Windows folder could not be located")?
@@ -461,7 +470,7 @@ fn check_amd_driver_update() -> Reply<()> {
 
 #[tauri::command]
 fn open_adrenalin_software() -> Reply<()> {
-    reply((|| {
+    reply::<(), anyhow::Error>((|| {
         // Try to open AMD Adrenalin software
         let adrenalin_paths = [
             r"C:\Program Files\AMD\CNext\CNext\RadeonSoftware.exe",
@@ -521,17 +530,61 @@ fn get_performance_data() -> PerformanceData {
 }
 
 #[tauri::command]
+fn get_vram_stats(state: State<'_, Launcher>) -> Reply<GpuStats> {
+    let gpu_host_guard = state.gpu_host.read();
+    if let Some(gpu_host) = gpu_host_guard.as_ref() {
+        reply::<GpuStats, anyhow::Error>(Ok(gpu_host.get_gpu_stats()))
+    } else {
+        // Return empty stats if GPU host not initialized
+        reply::<GpuStats, anyhow::Error>(Ok(GpuStats {
+            device_name: "Unknown".to_string(),
+            vendor: larp_gpu::GpuVendor::Unknown,
+            vram: None,
+            shader_cache: larp_gpu::ShaderCacheStats {
+                total_entries: 0,
+                total_size: 0,
+                max_size: 0,
+                usage_percent: 0.0,
+            },
+            rdna_generation: None,
+            has_resizable_bar: false,
+        }))
+    }
+}
+
+#[tauri::command]
+fn schedule_vram_defrag(state: State<'_, Launcher>) -> Reply<()> {
+    let gpu_host_guard = state.gpu_host.read();
+    if let Some(gpu_host) = gpu_host_guard.as_ref() {
+        gpu_host.schedule_defrag();
+        reply::<(), anyhow::Error>(Ok(()))
+    } else {
+        reply::<(), anyhow::Error>(Err(anyhow::anyhow!("GPU host not initialized")))
+    }
+}
+
+#[tauri::command]
+fn run_vram_defrag(state: State<'_, Launcher>) -> Reply<larp_gpu::DefragResult> {
+    let gpu_host_guard = state.gpu_host.read();
+    if let Some(gpu_host) = gpu_host_guard.as_ref() {
+        reply(gpu_host.defrag().map_err(|e| format!("{:?}", e)))
+    } else {
+        reply::<larp_gpu::DefragResult, anyhow::Error>(Err(anyhow::anyhow!("GPU host not initialized")))
+    }
+}
+
+#[tauri::command]
 fn register_global_hotkeys() -> Reply<()> {
     // In a real implementation, this would register global hotkeys
     // For now, return success
-    reply(Ok(()))
+    reply::<(), anyhow::Error>(Ok(()))
 }
 
 #[tauri::command]
 fn frontend_event(_event: String, _data: serde_json::Value) -> Reply<()> {
     // Forward event to frontend via Tauri event system
     // This would be used for overlay communication
-    reply(Ok(()))
+    reply::<(), anyhow::Error>(Ok(()))
 }
 
 /// The build's identity (`build.rs`), kept in the executable as
@@ -559,11 +612,60 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            let gpu_host = Arc::new(RwLock::new(None::<GpuHost>));
+
+            // Initialize GPU host with detected hardware
+            let hw = hardware::detect();
+            if let (Some(gpu_name), Some(vram_bytes)) = (hw.gpu.clone(), hw.vram_bytes) {
+                let vendor_id = hw.vendor_id.unwrap_or(0);
+                let vendor = larp_gpu::GpuVendor::from(vendor_id as u32);
+
+                // Detect RDNA generation
+                let gpu_lower = gpu_name.to_lowercase();
+                let rdna_gen = if gpu_lower.contains("rx 9") || gpu_lower.contains("radeon rx 9") || gpu_lower.contains("gfx12") {
+                    Some(larp_gpu::RdnaGeneration::Rdna4)
+                } else if gpu_lower.contains("rx 7") || gpu_lower.contains("radeon rx 7") || gpu_lower.contains("gfx11") {
+                    Some(larp_gpu::RdnaGeneration::Rdna3)
+                } else if gpu_lower.contains("rx 6") || gpu_lower.contains("radeon rx 6") || gpu_lower.contains("gfx10.3") {
+                    Some(larp_gpu::RdnaGeneration::Rdna2)
+                } else if gpu_lower.contains("rx 5") || gpu_lower.contains("radeon rx 5") || gpu_lower.contains("gfx10") {
+                    Some(larp_gpu::RdnaGeneration::Rdna1)
+                } else {
+                    None
+                };
+
+                let has_resizable_bar = hw.hags.unwrap_or(false); // HAGS enabled implies Resizable BAR support
+
+                let mut host = GpuHostBuilder::new()
+                    .enable_vram_management(true)
+                    .enable_shader_cache(true)
+                    .shader_cache_size(2 * 1024 * 1024 * 1024) // 2 GB
+                    .build();
+
+                let device_info = larp_gpu::GpuDeviceInfo {
+                    name: gpu_name,
+                    vendor,
+                    vendor_id: vendor_id as u32,
+                    device_id: hw.device_id.unwrap_or(0) as u32,
+                    vram_bytes: vram_bytes as u64,
+                    rdna_generation: rdna_gen,
+                    has_resizable_bar,
+                    driver_version: hw.driver_version,
+                };
+
+                if let Err(e) = host.initialize(device_info) {
+                    tracing::warn!("Failed to initialize GPU host: {:?}", e);
+                } else {
+                    *gpu_host.write() = Some(host);
+                }
+            }
+
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                gpu_host,
             });
             let window = &app.config().app.windows[0];
             tauri::WebviewWindowBuilder::from_config(app, window)?
@@ -605,8 +707,18 @@ fn main() {
             check_amd_driver_update,
             open_adrenalin_software,
             get_performance_data,
+            // VRAM Management commands
+            get_vram_stats,
+            schedule_vram_defrag,
+            run_vram_defrag,
             register_global_hotkeys,
             frontend_event,
+            // Controller commands
+            controller::get_controllers_command,
+            controller::get_controller_state_command,
+            controller::set_rumble_command,
+            controller::get_battery_command,
+            controller::stop_rumble_command,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

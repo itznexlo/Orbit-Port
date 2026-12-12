@@ -18,6 +18,13 @@ tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
 tempfile = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
+larp-gpu = { path = "../crates/larp-gpu" }
+parking_lot = "0.12"
+crossbeam-utils = "0.8"
+smallvec = "1"
+tracing = "0.1"
+lazy_static = "1.4"
+dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_UI_Input_XboxController", "Gaming_Input"] }

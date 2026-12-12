@@ -1,0 +1,21 @@
+[package]
+name = "larp-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "GPU resource management for LARP: VRAM allocation, defragmentation, and memory pressure handling"
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.37", features = [] }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+tracing = "0.1"
+crossbeam-utils = "0.8"
+raw-window-handle = "0.6"
+smallvec = "1"
+
+[features]
+default = []
+# Vulkan-specific features (ash is already a required dependency)
+vulkan = []

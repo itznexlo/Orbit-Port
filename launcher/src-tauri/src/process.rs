@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -9,11 +9,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
+use tempfile::NamedTempFile;
+use zip::ZipArchive;
 
 use crate::{
     config::{self, Config, GAME_EXE},
+    runtimes,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -150,6 +155,105 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
+/// Verifies the Direct3D 12 Agility SDK (D3D12Core.dll) is present and correct.
+/// If missing, attempts to auto-install it from the NuGet package.
+/// This is required for D3D12CreateDevice to succeed (ID3D12Device15, byte-offset buffer views).
+fn ensure_agility_sdk(root: &Path) -> Result<()> {
+    let d3d12_dir = root.join("D3D12");
+    let core_dll = d3d12_dir.join("D3D12Core.dll");
+    const EXPECTED_SHA256: &str = "70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0";
+
+    // Check if already present and correct
+    if core_dll.is_file() {
+        use sha2::{Digest, Sha256};
+        if let Ok(bytes) = std::fs::read(&core_dll) {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let actual = format!("{:x}", hasher.finalize());
+            if actual.eq_ignore_ascii_case(EXPECTED_SHA256) {
+                return Ok(()); // Verified
+            }
+        }
+    }
+
+    // Not present or wrong version - auto-install using the runtime installer
+    // We need an AppHandle for the runtime installer, but we don't have one here.
+    // Instead, we'll do a direct download and install.
+    install_agility_sdk_direct(&d3d12_dir, &core_dll, EXPECTED_SHA256)
+}
+
+fn install_agility_sdk_direct(d3d12_dir: &Path, core_dll: &Path, expected_sha256: &str) -> Result<()> {
+    use reqwest::blocking::Client;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use tempfile::NamedTempFile;
+    use zip::ZipArchive;
+
+    const NUGET_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg";
+    const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+    const MAX_MEMBER: u64 = 192 * 1024 * 1024;
+
+    std::fs::create_dir_all(d3d12_dir)?;
+
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent("Orbit Launcher/1.0")
+        .build()?;
+
+    // Download the NuGet package
+    let mut response = client.get(NUGET_URL).send()?.error_for_status()?;
+    let total = response.content_length().unwrap_or(0);
+    if total > MAX_DOWNLOAD {
+        anyhow::bail!("Agility SDK package exceeds download size limit");
+    }
+
+    let mut file = NamedTempFile::new_in(d3d12_dir)?;
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let read = response.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        if bytes > MAX_DOWNLOAD {
+            anyhow::bail!("Agility SDK package exceeds download size limit");
+        }
+        file.write_all(&buffer[..read])?;
+    }
+    file.seek(SeekFrom::Start(0))?;
+
+    // Extract D3D12Core.dll from the package
+    let mut archive = ZipArchive::new(file)?;
+    let mut dll_entry = archive.by_name("build/native/bin/x64/D3D12Core.dll")
+        .context("D3D12Core.dll not found in Agility SDK package")?;
+
+    // Stage the file
+    let mut staged = NamedTempFile::new_in(d3d12_dir)?;
+    let bytes = std::io::copy(&mut dll_entry.by_ref().take(MAX_MEMBER + 1), &mut staged)?;
+    if bytes > MAX_MEMBER {
+        anyhow::bail!("D3D12Core.dll exceeds file size limit");
+    }
+    staged.seek(SeekFrom::Start(0))?;
+
+    // Verify SHA256
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut std::io::Read::by_ref(&mut staged).take(MAX_DOWNLOAD + 1), &mut hasher)?;
+    let actual = format!("{:x}", hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        anyhow::bail!("SHA-256 mismatch for D3D12Core.dll. Expected {expected_sha256}, got {actual}");
+    }
+    staged.as_file().sync_all()?;
+
+    // Atomically move to final location
+    staged.persist(core_dll)
+        .with_context(|| format!("Installing {}", core_dll.display()))?;
+
+    Ok(())
+}
+
 fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
     [root.join(subdir), game_dir.join("bin").join(subdir)]
         .into_iter()
@@ -267,6 +371,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_D3D12_PATH",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -304,6 +409,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
     if kind == Kind::Profile {
         return Ok(child);
+    }
+
+    // Verify and auto-install Direct3D 12 Agility SDK (required for D3D12Core.dll)
+    // This must be present before the game starts or D3D12CreateDevice will fail.
+    // Required for both Play and Prepare Shaders since both run orbit.exe.
+    if matches!(kind, Kind::Play | Kind::Shaders) {
+        ensure_agility_sdk(root)?;
     }
 
     config::validate_path("gameDir", &paths.game_dir)?;
@@ -356,10 +468,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .unwrap_or_else(|| root.join("xess"));
     let streamline_dir =
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let d3d12_dir = root.join("D3D12");
     child
         .env("LARP_DLSS_PATH", dlss_dir)
         .env("LARP_FSR_PATH", fsr_dir)
-        .env("LARP_XESS_PATH", &xess_dir);
+        .env("LARP_XESS_PATH", &xess_dir)
+        .env("LARP_D3D12_PATH", &d3d12_dir);
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
@@ -723,6 +837,14 @@ impl Runner {
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
+                // Auto-install Core + AMD runtimes (Agility SDK, FSR, AFMF, Anti-Lag+, RSR, Boost, Chill, SAM)
+                // before game launch. This is required for D3D12Core.dll and AMD FidelityFX.
+                output.message("Verifying AMD runtimes (Agility SDK, FSR, AFMF, Anti-Lag+)…");
+                if let Err(e) = runtimes::install(&output.app, root, None) {
+                    output.note(format!("Runtime installation warning: {e:#}. Continuing launch..."));
+                } else {
+                    output.note("Core + AMD runtimes verified/installed (Agility SDK, FSR, AFMF, Anti-Lag+, RSR, Boost, Chill, SAM).");
+                }
                 warn_foreign_shaders(config, root, output);
                 ensure_amd_profile(&config.paths.larp_exe, root, output);
             }
